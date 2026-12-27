@@ -2443,6 +2443,8 @@ func (e *Endpoint) Disconnect() tcpip.Error {
 	state := e.EndpointState()
 	switch state {
 	case StateInitial, StateBound:
+		// Shutdown keeps its flags, although it fails in these states.
+		e.shutdownFlags = 0
 		return nil
 	case StateConnecting, StateSynSent:
 		lastError = &tcpip.ErrConnectionReset{}
@@ -2534,6 +2536,9 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 			return err
 		}
 		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, 0)
+		if addr.Addr.IsValid() {
+			e.boundNICID = nicID
+		}
 	}
 	return nil
 }
@@ -2588,6 +2593,28 @@ func (e *Endpoint) bindsToV4AndV6(netProto tcpip.NetworkProtocolNumber, addr net
 func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	e.LockUser()
 	defer e.UnlockUser()
+	return e.connectLocked(addr)
+}
+
+// ConnectResult returns the result of a Connect to addr that returned
+// ErrConnectStarted, after the endpoint became writable. Unlike Connect, it does
+// not start a new connection if the endpoint was disconnected.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (e *Endpoint) ConnectResult(addr tcpip.FullAddress) tcpip.Error {
+	e.LockUser()
+	defer e.UnlockUser()
+	switch e.EndpointState() {
+	case StateInitial, StateBound:
+		return &tcpip.ErrConnectionAborted{}
+	}
+	return e.connectLocked(addr)
+}
+
+// +checklocks:e.mu
+// +checklocksexclude:e.segmentQueue.mu
+func (e *Endpoint) connectLocked(addr tcpip.FullAddress) tcpip.Error {
 	err := e.connect(addr, true)
 	if err != nil {
 		if !err.IgnoreStats() {
@@ -2757,9 +2784,10 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 
 	nicID := addr.NIC
 	switch e.EndpointState() {
-	case StateBound:
+	case StateInitial, StateBound:
 		// If we're already bound to a NIC but the caller is requesting
-		// that we use a different one now, we cannot proceed.
+		// that we use a different one now, we cannot proceed. In StateInitial,
+		// only a disconnected endpoint that keeps its address has a NIC.
 		if e.boundNICID == 0 {
 			break
 		}
@@ -2769,10 +2797,6 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		}
 
 		nicID = e.boundNICID
-
-	case StateInitial:
-		// Nothing to do. We'll eventually fill-in the gaps in the ID (if any)
-		// when we find a route.
 
 	case StateConnecting, StateSynSent, StateSynRecv:
 		// A connection request has already been issued but hasn't completed
@@ -3041,7 +3065,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 		// automatically bound to a random free port with the local
 		// address set to INADDR_ANY, or to the address that a
 		// disconnected socket keeps.
-		if err := e.bindLocked(tcpip.FullAddress{Addr: e.BindAddr}); err != nil {
+		if err := e.bindLocked(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.BindAddr}); err != nil {
 			return err
 		}
 	}
@@ -3271,7 +3295,7 @@ func (e *Endpoint) enqueueSegment(s *segment) bool {
 	return true
 }
 
-func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, pkt *stack.PacketBuffer) {
+func (e *Endpoint) onICMPError(id stack.TransportEndpointID, err tcpip.Error, transErr stack.TransportError, pkt *stack.PacketBuffer) {
 	// Update last error first.
 	e.lastErrorMu.Lock()
 	e.lastError = err
@@ -3296,13 +3320,13 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 			Payload: pkt.Data().AsRange().ToView(),
 			Dst: tcpip.FullAddress{
 				NIC:  pkt.NICID,
-				Addr: e.TransportEndpointInfo.ID.Remote.Addr(),
-				Port: e.TransportEndpointInfo.ID.Remote.Port(),
+				Addr: id.Remote.Addr(),
+				Port: id.Remote.Port(),
 			},
 			Offender: tcpip.FullAddress{
 				NIC:  pkt.NICID,
-				Addr: e.TransportEndpointInfo.ID.Local.Addr(),
-				Port: e.TransportEndpointInfo.ID.Local.Port(),
+				Addr: id.Local.Addr(),
+				Port: id.Local.Port(),
 			},
 			NetProto: pkt.NetworkProtocolNumber,
 		})
@@ -3333,7 +3357,7 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 }
 
 // HandleError implements stack.TransportEndpoint.
-func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketBuffer) {
+func (e *Endpoint) HandleError(id stack.TransportEndpointID, transErr stack.TransportError, pkt *stack.PacketBuffer) {
 	handlePacketTooBig := func(mtu uint32) {
 		e.sndQueueInfo.sndQueueMu.Lock()
 		update := false
@@ -3357,19 +3381,19 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 	case stack.PacketTooBigTransportError:
 		handlePacketTooBig(transErr.Info())
 	case stack.DestinationHostUnreachableTransportError:
-		e.onICMPError(&tcpip.ErrHostUnreachable{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrHostUnreachable{}, transErr, pkt)
 	case stack.DestinationNetworkUnreachableTransportError:
-		e.onICMPError(&tcpip.ErrNetworkUnreachable{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrNetworkUnreachable{}, transErr, pkt)
 	case stack.DestinationPortUnreachableTransportError:
-		e.onICMPError(&tcpip.ErrConnectionRefused{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrConnectionRefused{}, transErr, pkt)
 	case stack.DestinationProtoUnreachableTransportError:
-		e.onICMPError(&tcpip.ErrUnknownProtocolOption{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrUnknownProtocolOption{}, transErr, pkt)
 	case stack.SourceRouteFailedTransportError:
-		e.onICMPError(&tcpip.ErrNotSupported{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrNotSupported{}, transErr, pkt)
 	case stack.SourceHostIsolatedTransportError:
-		e.onICMPError(&tcpip.ErrNoNet{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrNoNet{}, transErr, pkt)
 	case stack.DestinationHostDownTransportError:
-		e.onICMPError(&tcpip.ErrHostDown{}, transErr, pkt)
+		e.onICMPError(id, &tcpip.ErrHostDown{}, transErr, pkt)
 	}
 }
 

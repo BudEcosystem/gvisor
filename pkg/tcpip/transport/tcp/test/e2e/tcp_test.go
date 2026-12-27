@@ -285,6 +285,127 @@ func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 	return c.Clock.NowMonotonic()
 }
 
+// The result of a connection attempt that was disconnected is an error, and
+// asking for it does not start another attempt.
+func TestConnectResultAfterDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	c.Connect(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, nil /* options */)
+
+	if err := c.EP.Disconnect(); err != nil {
+		t.Fatalf("c.EP.Disconnect(): %s", err)
+	}
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+
+	err := c.EP.(*tcp.Endpoint).ConnectResult(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+	if d := cmp.Diff(&tcpip.ErrConnectionAborted{}, err); d != "" {
+		t.Errorf("ConnectResult(...) mismatch (-want +got):\n%s", d)
+	}
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateInitial; got != want {
+		t.Errorf("got endpoint state = %s, want = %s", got, want)
+	}
+	c.CheckNoPacketTimeout("packet after the disconnect", 50*time.Millisecond)
+}
+
+// A disconnect that releases the port keeps the NIC of the bound address.
+func TestDisconnectKeepsBoundNIC(t *testing.T) {
+	const nicID = 3
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	// NIC 1 has the same address, so that the address does not give the NIC.
+	addr := tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("fe80::cafe/64"),
+	}
+	if err := c.Stack().CreateNIC(nicID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+	}
+	for _, id := range []tcpip.NICID{1, nicID} {
+		if err := c.Stack().AddProtocolAddress(id, addr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", id, addr, err)
+		}
+	}
+	c.CreateV6Endpoint(true /* v6only */)
+	if err := c.EP.Bind(tcpip.FullAddress{NIC: nicID, Addr: addr.AddressWithPrefix.Addr()}); err != nil {
+		t.Fatalf("c.EP.Bind(...): %s", err)
+	}
+
+	check := func(when string) {
+		t.Helper()
+		got, err := c.EP.GetLocalAddress()
+		if err != nil {
+			t.Fatalf("%s: c.EP.GetLocalAddress(): %s", when, err)
+		}
+		if got.NIC != nicID || got.Addr != addr.AddressWithPrefix.Addr() {
+			t.Errorf("%s: got local address = %+v, want NIC = %d, Addr = %s", when, got, nicID, addr.AddressWithPrefix.Addr())
+		}
+	}
+	for range 2 {
+		if err := c.EP.Listen(1); err != nil {
+			t.Fatalf("c.EP.Listen(1): %s", err)
+		}
+		check("listening")
+		if err := c.EP.Disconnect(); err != nil {
+			t.Fatalf("c.EP.Disconnect(): %s", err)
+		}
+		check("disconnected")
+	}
+
+	err := c.EP.Connect(tcpip.FullAddress{NIC: 1, Addr: context.TestV6Addr, Port: context.TestPort})
+	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, err); d != "" {
+		t.Errorf("Connect(...) through another NIC mismatch (-want +got):\n%s", d)
+	}
+}
+
+// An ICMP error that arrives during a disconnect reports the addresses of the
+// packet that caused it.
+func TestDisconnectDuringICMPError(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+
+	for range 50 {
+		c.Connect(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, nil /* options */)
+		sent := c.BuildSegmentWithAddrs(nil, &context.Headers{
+			SrcPort: c.Port,
+			DstPort: context.TestPort,
+			Flags:   header.TCPFlagAck,
+		}, context.StackAddr, context.TestAddr)
+		quote := buffer.NewViewWithData(sent.Flatten())
+		sent.Release()
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+		})
+		if err := c.EP.Disconnect(); err != nil {
+			t.Errorf("c.EP.Disconnect(): %s", err)
+		}
+		wg.Wait()
+		quote.Release()
+
+		for e := c.EP.SocketOptions().DequeueErr(); e != nil; e = c.EP.SocketOptions().DequeueErr() {
+			e.Payload.Release()
+			if e.Dst.Addr != context.TestAddr || e.Dst.Port != context.TestPort {
+				t.Errorf("got Dst = %+v, want = %s:%d", e.Dst, context.TestAddr, context.TestPort)
+			}
+			if e.Offender.Addr != context.StackAddr || e.Offender.Port != c.Port {
+				t.Errorf("got Offender = %+v, want = %s:%d", e.Offender, context.StackAddr, c.Port)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+		rst := c.GetPacket()
+		checker.IPv4(t, rst, checker.TCP(checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+		rst.Release()
+	}
+}
+
 // Test for ICMP error handling without completing handshake.
 func TestConnectICMPError(t *testing.T) {
 	arm, resume := make(chan struct{}), make(chan struct{})

@@ -892,14 +892,11 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 		return syserr.FromError(err)
 	}
 
-	// Another task may have disconnected the socket. Connect() would then start
-	// a new connection.
-	switch tcp.EndpointState(s.Endpoint.State()) {
-	case tcp.StateInitial, tcp.StateBound:
-		return syserr.ErrConnectionAborted
+	// Another task may have disconnected the socket, so do not use Connect() to
+	// find the result: it could start a new connection.
+	if ep, ok := s.Endpoint.(*tcp.Endpoint); ok {
+		return syserr.TranslateNetstackError(ep.ConnectResult(addr))
 	}
-
-	// Call Connect() again after blocking to find connect's result.
 	return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
 }
 

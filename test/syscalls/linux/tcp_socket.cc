@@ -3209,6 +3209,19 @@ void SetTimeouts(int fd) {
       SyscallSucceeds());
 }
 
+// WaitForSynSent waits until fd has sent a SYN and has no answer to it.
+void WaitForSynSent(int fd) {
+  const absl::Time deadline = absl::Now() + absl::Milliseconds(kTimeoutMillis);
+  tcp_info info = {};
+  while (info.tcpi_state != TCP_SYN_SENT) {
+    ASSERT_LT(absl::Now(), deadline)
+        << "state " << static_cast<int>(info.tcpi_state);
+    socklen_t len = sizeof(info);
+    ASSERT_THAT(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len),
+                SyscallSucceeds());
+  }
+}
+
 // ConnectAndExchange connects fd to listener, and sends data both ways.
 void ConnectAndExchange(int fd, BoundSocket& listener) {
   ASSERT_THAT(
@@ -3240,6 +3253,26 @@ TEST_P(SimpleTcpSocketTest, DisconnectUnconnected) {
   EXPECT_THAT(Disconnect(s.get()), SyscallSucceeds());
   EXPECT_EQ(SocketError(s.get()), 0);
   ConnectAndExchange(s.get(), listener);
+}
+
+// A disconnect clears a shutdown of a socket that was not connected.
+TEST_P(SimpleTcpSocketTest, DisconnectUnconnectedShutdown) {
+  BoundSocket listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  for (const bool bound : {false, true}) {
+    SCOPED_TRACE(bound ? "bound" : "not bound");
+    BoundSocket s = ASSERT_NO_ERRNO_AND_VALUE(BindLoopback(GetParam()));
+    if (!bound) {
+      s.fd = ASSERT_NO_ERRNO_AND_VALUE(
+          Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+    }
+    ASSERT_THAT(shutdown(s.fd.get(), SHUT_WR), SyscallFailsWithErrno(ENOTCONN));
+    ASSERT_THAT(Disconnect(s.fd.get()), SyscallSucceeds());
+    ConnectAndExchange(s.fd.get(), listener);
+    ASSERT_THAT(shutdown(s.fd.get(), SHUT_RD), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(send)(s.fd.get(), "x", 1, MSG_NOSIGNAL),
+                SyscallSucceedsWithValue(1));
+  }
 }
 
 TEST_P(SimpleTcpSocketTest, DisconnectEstablished) {
@@ -3301,6 +3334,7 @@ TEST_P(SimpleTcpSocketTest, DisconnectConnecting) {
       Socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
   ASSERT_THAT(connect(s.get(), AsSockAddr(&full.addr), full.addrlen),
               SyscallFailsWithErrno(EINPROGRESS));
+  ASSERT_NO_FATAL_FAILURE(WaitForSynSent(s.get()));
 
   ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
   EXPECT_EQ(SocketError(s.get()), ECONNRESET);
@@ -3686,13 +3720,7 @@ TEST_P(SimpleTcpSocketTest, DisconnectUnblocksOtherThreads) {
       EXPECT_THAT(connect(s.get(), AsSockAddr(&full.addr), full.addrlen),
                   SyscallFailsWithErrno(not_timeout));
     });
-    tcp_info info = {};
-    while (info.tcpi_state != TCP_SYN_SENT) {
-      socklen_t len = sizeof(info);
-      ASSERT_THAT(getsockopt(s.get(), IPPROTO_TCP, TCP_INFO, &info, &len),
-                  SyscallSucceeds());
-      ASSERT_NE(info.tcpi_state, TCP_ESTABLISHED);
-    }
+    ASSERT_NO_FATAL_FAILURE(WaitForSynSent(s.get()));
     absl::SleepFor(absl::Milliseconds(100));
     ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
   }
