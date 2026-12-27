@@ -142,6 +142,17 @@ func (s EndpointState) closed() bool {
 	}
 }
 
+// receivesSegments returns true when s is one of the states in which an endpoint
+// processes inbound segments.
+func (s EndpointState) receivesSegments() bool {
+	switch s {
+	case StateInitial, StateBound, StateClose, StateError:
+		return false
+	default:
+		return true
+	}
+}
+
 // String implements fmt.Stringer.String.
 func (s EndpointState) String() string {
 	switch s {
@@ -462,7 +473,8 @@ type Endpoint struct {
 	boundPortFlags    ports.Flags
 	boundDest         netip.AddrPort
 
-	// A caller-selected local port remains reserved on a refused active open.
+	// A caller-selected local port remains reserved on a refused active open and
+	// on a disconnect.
 	//
 	// +checklocks:mu
 	fixedBindPort bool
@@ -1083,9 +1095,9 @@ func (e *Endpoint) purgeWriteQueue() {
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) Abort() {
-	defer e.drainClosingSegmentQueue()
 	e.LockUser()
 	defer e.UnlockUser()
+	defer e.drainClosingSegmentQueue()
 	defer e.purgeReadQueue()
 	// Reset all connected endpoints.
 	switch state := e.EndpointState(); {
@@ -2415,9 +2427,158 @@ func (e *Endpoint) checkV4MappedLocked(addr tcpip.FullAddress, bind bool) (tcpip
 	return unwrapped, netProto, nil
 }
 
-// Disconnect implements tcpip.Endpoint.Disconnect.
-func (*Endpoint) Disconnect() tcpip.Error {
-	return &tcpip.ErrNotSupported{}
+// Disconnect implements tcpip.Endpoint.Disconnect. It resets the connection, or
+// stops listening, and drops the queued data. The endpoint can then connect or
+// listen again. Like Linux, it keeps the socket options, and the local address
+// and port that were chosen by the caller of Bind.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (e *Endpoint) Disconnect() tcpip.Error {
+	e.LockUser()
+	defer e.UnlockUser()
+
+	// SO_ERROR reports the lost connection.
+	lastError := e.hardErrorLocked()
+	state := e.EndpointState()
+	switch state {
+	case StateInitial, StateBound:
+		return nil
+	case StateConnecting, StateSynSent:
+		lastError = &tcpip.ErrConnectionReset{}
+	case StateSynRecv, StateEstablished, StateFinWait1, StateFinWait2, StateCloseWait:
+		lastError = &tcpip.ErrConnectionReset{}
+		e.sendResetLocked()
+	case StateClosing, StateLastAck:
+		// The peer does not get the data that is not sent yet.
+		if e.snd.writeNext != nil {
+			lastError = &tcpip.ErrConnectionReset{}
+			e.sendResetLocked()
+		}
+	}
+	if state.connected() {
+		e.stack.Stats().TCP.EstablishedClosed.Increment()
+	}
+	if e.h != nil && e.h.retransmitTimer != nil {
+		e.h.retransmitTimer.stop()
+	}
+	e.purgePendingRcvQueue()
+	e.purgeReadQueue()
+	port := e.TransportEndpointInfo.ID.Local.Port()
+	e.cleanupEndpointLocked(e.fixedBindPort)
+	e.setEndpointState(StateClose)
+	e.drainClosingSegmentQueue()
+
+	err := e.reinitLocked(port)
+	e.lastErrorMu.Lock()
+	e.lastError = lastError
+	e.lastErrorMu.Unlock()
+	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+	return err
+}
+
+// reinitLocked returns a closed endpoint to the state it had before it was
+// connected or listening. port is the local port that it had.
+//
+// +checklocks:e.mu
+func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
+	e.h = nil
+	e.snd = nil
+	e.rcv = nil
+	e.sack = SACKInfo{}
+	e.TCPEndpointStateInner = TCPEndpointStateInner{}
+	e.recentTSTime = tcpip.MonotonicTime{}
+	e.lastOutOfWindowAckTime = tcpip.MonotonicTime{}
+	e.finWait2Timer = nil
+	e.isConnectNotified = false
+	e.shutdownFlags = 0
+	e.connectionDirectionState.Store(uint32(connDirectionStateOpen))
+	// A checkpoint can set these for a connection that it cannot restore.
+	e.closed = false
+	e.terminateAtRestore = false
+
+	e.rcvQueueMu.Lock()
+	e.RcvClosed = false
+	e.RcvAutoParams = RcvBufAutoTuneParams{
+		Disabled:     e.RcvAutoParams.Disabled,
+		UserDisabled: e.RcvAutoParams.UserDisabled,
+	}
+	e.rcvQueueMu.Unlock()
+
+	e.sndQueueInfo.sndQueueMu.Lock()
+	e.sndQueueInfo.SndClosed = false
+	e.sndQueueInfo.SndMTU = math.MaxInt32
+	e.sndQueueInfo.sndQueueMu.Unlock()
+
+	e.keepalive.Lock()
+	e.keepalive.unacked = 0
+	e.keepalive.timer.init(e, e.keepaliveTimerExpired)
+	e.keepalive.Unlock()
+
+	if e.isPortReserved {
+		return e.rebindLocked(port)
+	}
+
+	nicID := e.boundNICID
+	e.boundNICID = 0
+	e.TransportEndpointInfo.ID = stack.TransportEndpointID{}
+	e.setEndpointState(StateInitial)
+	if e.fixedBindPort {
+		// The port was released when the connection failed.
+		e.fixedBindPort = false
+		return e.bindLocked(tcpip.FullAddress{NIC: nicID, Addr: e.BindAddr, Port: port})
+	}
+	if e.BindAddr.IsValid() {
+		addr, _, err := e.checkV4MappedLocked(tcpip.FullAddress{Addr: e.BindAddr}, true /* bind */)
+		if err != nil {
+			return err
+		}
+		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, 0)
+	}
+	return nil
+}
+
+// rebindLocked returns an endpoint that still has its port reservation to
+// StateBound. If the port cannot be reserved again for IPv4, it releases the
+// port and returns the endpoint to StateInitial.
+//
+// +checklocks:e.mu
+func (e *Endpoint) rebindLocked(port uint16) tcpip.Error {
+	if !e.boundAddr.IsValid() {
+		e.boundNICID = 0
+	}
+	e.TransportEndpointInfo.ID = stack.TransportEndpointID{Local: netip.AddrPortFrom(e.boundAddr, port)}
+	e.effectiveNetProtos = e.boundNetProtos
+	if e.bindsToV4AndV6(e.boundNetProtos[0], e.boundAddr) && len(e.boundNetProtos) == 1 {
+		// connect() released the IPv4 reservation of a dual-stack wildcard
+		// bind.
+		portRes := ports.Reservation{
+			Networks:     []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber},
+			Transport:    ProtocolNumber,
+			Local:        e.TransportEndpointInfo.ID.Local,
+			Flags:        e.boundPortFlags,
+			BindToDevice: e.boundBindToDevice,
+		}
+		if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
+			e.releasePortLocked()
+			e.fixedBindPort = false
+			e.TransportEndpointInfo.ID = stack.TransportEndpointID{}
+			e.setEndpointState(StateInitial)
+			return err
+		}
+		e.boundNetProtos = []tcpip.NetworkProtocolNumber{header.IPv6ProtocolNumber, header.IPv4ProtocolNumber}
+		e.effectiveNetProtos = e.boundNetProtos
+	}
+	e.setEndpointState(StateBound)
+	return nil
+}
+
+// bindsToV4AndV6 returns whether a bind to addr reserves the port for both IPv4
+// and IPv6.
+//
+// +checklocks:e.mu
+func (e *Endpoint) bindsToV4AndV6(netProto tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
+	return netProto == header.IPv6ProtocolNumber && !addr.IsValid() && !e.ops.GetV6Only() && e.stack.CheckNetworkProtocol(header.IPv4ProtocolNumber)
 }
 
 // Connect connects the endpoint to its peer.
@@ -2699,6 +2860,9 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrConnectStarted{}
 	}
 
+	// Drop an error from before a disconnect.
+	e.lastErrorLocked()
+
 	// Start a new handshake.
 	h := e.newHandshake()
 	e.setEndpointState(StateSynSent)
@@ -2875,8 +3039,9 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	if e.EndpointState() == StateInitial {
 		// The listen is called on an unbound socket, the socket is
 		// automatically bound to a random free port with the local
-		// address set to INADDR_ANY.
-		if err := e.bindLocked(tcpip.FullAddress{}); err != nil {
+		// address set to INADDR_ANY, or to the address that a
+		// disconnected socket keeps.
+		if err := e.bindLocked(tcpip.FullAddress{Addr: e.BindAddr}); err != nil {
 			return err
 		}
 	}
@@ -2974,7 +3139,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return &tcpip.ErrAlreadyBound{}
 	}
 
-	e.BindAddr = addr.Addr
+	bindAddr := addr.Addr
 	addr, netProto, err := e.checkV4MappedLocked(addr, true /* bind */)
 	if err != nil {
 		return err
@@ -2985,12 +3150,8 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	// Expand netProtos to include v4 and v6 under dual-stack if the caller is
 	// binding to a wildcard (empty) address, and this is an IPv6 endpoint with
 	// v6only set to false.
-	if netProto == header.IPv6ProtocolNumber {
-		stackHasV4 := e.stack.CheckNetworkProtocol(header.IPv4ProtocolNumber)
-		alsoBindToV4 := !e.ops.GetV6Only() && addr.Addr == netip.Addr{} && stackHasV4
-		if alsoBindToV4 {
-			netProtos = append(netProtos, header.IPv4ProtocolNumber)
-		}
+	if e.bindsToV4AndV6(netProto, addr.Addr) {
+		netProtos = append(netProtos, header.IPv4ProtocolNumber)
 	}
 
 	var nic tcpip.NICID
@@ -3001,8 +3162,8 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		if nic == 0 {
 			return &tcpip.ErrBadLocalAddress{}
 		}
-		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, e.TransportEndpointInfo.ID.Local.Port())
 	}
+	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, e.TransportEndpointInfo.ID.Local.Port())
 
 	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
 	portRes := ports.Reservation{
@@ -3034,6 +3195,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return err
 	}
 
+	e.BindAddr = bindAddr
 	e.boundBindToDevice = bindToDevice
 	e.boundPortFlags = e.portFlags
 	e.boundAddr = addr.Addr
@@ -3148,6 +3310,10 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 
 	if e.EndpointState().connecting() {
 		e.mu.Lock()
+		if !e.EndpointState().connecting() {
+			e.mu.Unlock()
+			return
+		}
 		if e.h != nil && e.h.listenEP != nil {
 			lEP := e.h.listenEP
 			// Remove from listening endpoints pending list.
@@ -3160,9 +3326,9 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 		e.cleanupFailedOpenLocked()
 		e.hardError = err
 		e.setEndpointState(StateError)
-		e.mu.Unlock()
 		e.drainClosingSegmentQueue()
 		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		e.mu.Unlock()
 	}
 }
 
