@@ -862,8 +862,10 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	}
 	addr = s.mapFamily(addr, family)
 
-	// Always return right away in the non-blocking case.
-	if !blocking {
+	// Always return right away in the non-blocking case. Only TCP connects in
+	// the background.
+	ep, ok := s.Endpoint.(*tcp.Endpoint)
+	if !ok || !blocking {
 		return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
 	}
 
@@ -873,7 +875,8 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	s.EventRegister(&e)
 	defer s.EventUnregister(&e)
 
-	switch err := s.Endpoint.Connect(addr); err.(type) {
+	attempt, connectErr := ep.ConnectAttempt(addr)
+	switch connectErr.(type) {
 	case *tcpip.ErrConnectStarted, *tcpip.ErrAlreadyConnecting:
 	case *tcpip.ErrNoPortAvailable:
 		if (s.family == unix.AF_INET || s.family == unix.AF_INET6) && s.skType == linux.SOCK_STREAM {
@@ -881,9 +884,9 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 			// find an available local ephemeral port.
 			return syserr.ErrAddressNotAvailable
 		}
-		return syserr.TranslateNetstackError(err)
+		return syserr.TranslateNetstackError(connectErr)
 	default:
-		return syserr.TranslateNetstackError(err)
+		return syserr.TranslateNetstackError(connectErr)
 	}
 
 	// It's pending, so we have to wait for a notification, and fetch the
@@ -892,12 +895,9 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 		return syserr.FromError(err)
 	}
 
-	// Another task may have disconnected the socket, so do not use Connect() to
-	// find the result: it could start a new connection.
-	if ep, ok := s.Endpoint.(*tcp.Endpoint); ok {
-		return syserr.TranslateNetstackError(ep.ConnectResult(addr))
-	}
-	return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
+	// Another task may have disconnected the socket, and connected it again, so
+	// ask for the result of this attempt.
+	return syserr.TranslateNetstackError(ep.ConnectResult(attempt, addr))
 }
 
 // Bind implements the linux syscall bind(2) for sockets backed by

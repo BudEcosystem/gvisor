@@ -285,29 +285,76 @@ func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 	return c.Clock.NowMonotonic()
 }
 
-// The result of a connection attempt that was disconnected is an error, and
-// asking for it does not start another attempt.
+// A caller that waits for a connection attempt only gets the result of that
+// attempt, also if the endpoint was disconnected and connected again.
 func TestConnectResultAfterDisconnect(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 	c.Create(-1 /* epRcvBuf */)
-	c.Connect(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, nil /* options */)
-
-	if err := c.EP.Disconnect(); err != nil {
-		t.Fatalf("c.EP.Disconnect(): %s", err)
+	ep := c.EP.(*tcp.Endpoint)
+	checkResult := func(what string, attempt uint32, addr tcpip.FullAddress, want tcpip.Error) {
+		t.Helper()
+		if d := cmp.Diff(want, ep.ConnectResult(attempt, addr)); d != "" {
+			t.Errorf("%s: ConnectResult(...) mismatch (-want +got):\n%s", what, d)
+		}
 	}
-	v := c.GetPacket()
-	defer v.Release()
-	checker.IPv4(t, v, checker.TCP(checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
-
-	err := c.EP.(*tcp.Endpoint).ConnectResult(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
-	if d := cmp.Diff(&tcpip.ErrConnectionAborted{}, err); d != "" {
-		t.Errorf("ConnectResult(...) mismatch (-want +got):\n%s", d)
+	start := func(addr tcpip.FullAddress) (uint32, header.TCP) {
+		t.Helper()
+		attempt, err := ep.ConnectAttempt(addr)
+		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+			t.Fatalf("ConnectAttempt(...) mismatch (-want +got):\n%s", d)
+		}
+		syn := c.GetPacket()
+		defer syn.Release()
+		checker.IPv4(t, syn, checker.TCP(checker.DstPort(addr.Port), checker.TCPFlags(header.TCPFlagSyn)))
+		return attempt, header.TCP(bytes.Clone(header.IPv4(syn.AsSlice()).Payload()))
 	}
-	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateInitial; got != want {
+
+	// The first attempt gets no answer.
+	first := tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort + 1}
+	firstAttempt, _ := start(first)
+	checkResult("first in progress", firstAttempt, first, &tcpip.ErrAlreadyConnecting{})
+	if err := ep.Disconnect(); err != nil {
+		t.Fatalf("ep.Disconnect(): %s", err)
+	}
+	checkResult("first disconnected", firstAttempt, first, &tcpip.ErrConnectionAborted{})
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateInitial; got != want {
 		t.Errorf("got endpoint state = %s, want = %s", got, want)
 	}
 	c.CheckNoPacketTimeout("packet after the disconnect", 50*time.Millisecond)
+
+	second := tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort}
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&waitEntry)
+	defer c.WQ.EventUnregister(&waitEntry)
+	secondAttempt, syn := start(second)
+	joinedAttempt, err := ep.ConnectAttempt(second)
+	if d := cmp.Diff(&tcpip.ErrAlreadyConnecting{}, err); d != "" {
+		t.Errorf("ConnectAttempt(...) while connecting mismatch (-want +got):\n%s", d)
+	}
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: syn.DestinationPort(),
+		DstPort: syn.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  context.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(syn.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(checker.TCPFlags(header.TCPFlagAck)))
+	select {
+	case <-notifyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection")
+	}
+
+	checkResult("first replaced", firstAttempt, first, &tcpip.ErrConnectionAborted{})
+	checkResult("second", secondAttempt, second, nil)
+	checkResult("joined second", joinedAttempt, second, nil)
+	if d := cmp.Diff(&tcpip.ErrAlreadyConnected{}, ep.Connect(second)); d != "" {
+		t.Errorf("Connect(...) while connected mismatch (-want +got):\n%s", d)
+	}
 }
 
 // A disconnect that releases the port keeps the NIC of the bound address.

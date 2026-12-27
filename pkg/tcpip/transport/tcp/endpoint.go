@@ -458,6 +458,13 @@ type Endpoint struct {
 	ipv6HopLimit      int16
 	isConnectNotified bool
 
+	// disconnects counts the calls to Disconnect that ended a connection or a
+	// connection attempt. An endpoint can only connect again after one, so the
+	// count also identifies a connection attempt.
+	//
+	// +checklocks:mu
+	disconnects uint32
+
 	// h stores a reference to the current handshake state if the endpoint is in
 	// the SYN-SENT or SYN-RECV states, in which case endpoint == endpoint.h.ep.
 	// nil otherwise.
@@ -2446,6 +2453,9 @@ func (e *Endpoint) Disconnect() tcpip.Error {
 		// Shutdown keeps its flags, although it fails in these states.
 		e.shutdownFlags = 0
 		return nil
+	}
+	e.disconnects++
+	switch state {
 	case StateConnecting, StateSynSent:
 		lastError = &tcpip.ErrConnectionReset{}
 	case StateSynRecv, StateEstablished, StateFinWait1, StateFinWait2, StateCloseWait:
@@ -2596,18 +2606,33 @@ func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	return e.connectLocked(addr)
 }
 
-// ConnectResult returns the result of a Connect to addr that returned
-// ErrConnectStarted, after the endpoint became writable. Unlike Connect, it does
-// not start a new connection if the endpoint was disconnected.
+// ConnectAttempt is like Connect, but it also returns an ID of the connection
+// attempt that it started, or that was already in progress, for ConnectResult.
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) ConnectResult(addr tcpip.FullAddress) tcpip.Error {
+func (e *Endpoint) ConnectAttempt(addr tcpip.FullAddress) (uint32, tcpip.Error) {
 	e.LockUser()
 	defer e.UnlockUser()
-	switch e.EndpointState() {
-	case StateInitial, StateBound:
+	return e.disconnects, e.connectLocked(addr)
+}
+
+// ConnectResult returns the result of a connection attempt to addr, after the
+// endpoint became writable. Unlike Connect, it never starts a connection, and it
+// does not return the result of a later attempt.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (e *Endpoint) ConnectResult(attempt uint32, addr tcpip.FullAddress) tcpip.Error {
+	e.LockUser()
+	defer e.UnlockUser()
+	if e.disconnects != attempt {
 		return &tcpip.ErrConnectionAborted{}
+	}
+	if e.EndpointState().connected() {
+		// Every caller that waited for this attempt gets its result.
+		e.isConnectNotified = true
+		return nil
 	}
 	return e.connectLocked(addr)
 }
