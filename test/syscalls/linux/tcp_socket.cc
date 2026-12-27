@@ -35,14 +35,17 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>  // NOLINT
 #include <utility>
 #include <vector>
@@ -51,11 +54,13 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #ifdef __linux__
@@ -3197,8 +3202,8 @@ void FillAcceptQueue(BoundSocket& listener, std::vector<FileDescriptor>* fds) {
   }
 }
 
-// SetTimeouts makes sure that a test fails, and does not hang, if a call on fd
-// is not unblocked.
+// SetTimeouts makes sure that a test fails, and does not hang, if a send or
+// receive on fd is not unblocked.
 void SetTimeouts(int fd) {
   constexpr timeval kTimeout = {.tv_sec = 20};
   ASSERT_THAT(
@@ -3752,15 +3757,252 @@ TEST_P(SimpleTcpSocketTest, DisconnectUnblocksOtherThreads) {
     ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
   }
 
+  for (size_t i = 0; i < queued.size(); ++i) {
+    ASSERT_NO_ERRNO(Accept(full.fd.get(), nullptr, nullptr));
+  }
   ScopedThread accepting([&] {
-    for (size_t i = 0; i < queued.size(); ++i) {
-      EXPECT_THAT(accept(full.fd.get(), nullptr, nullptr), SyscallSucceeds());
-    }
     EXPECT_THAT(accept(full.fd.get(), nullptr, nullptr),
                 SyscallFailsWithErrno(EINVAL));
   });
   absl::SleepFor(absl::Milliseconds(200));
   ASSERT_THAT(Disconnect(full.fd.get()), SyscallSucceeds());
+}
+
+// A blocking connect() that starts just after another thread disconnected the
+// socket waits for its own connection.
+TEST_P(SimpleTcpSocketTest, DisconnectDuringConnect) {
+  // With hostinet, a blocking connect() does not wait for a connection that is
+  // already in progress.
+  SKIP_IF(IsRunningWithHostinet());
+
+  BoundSocket listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  BoundSocket full = ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 0));
+  std::vector<FileDescriptor> queued;
+  ASSERT_NO_FATAL_FAILURE(FillAcceptQueue(full, &queued));
+
+  for (int i = 0; i < 300; ++i) {
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    ASSERT_THAT(connect(s.get(), AsSockAddr(&full.addr), full.addrlen),
+                SyscallFailsWithErrno(EINPROGRESS));
+    int flags;
+    ASSERT_THAT(flags = fcntl(s.get(), F_GETFL), SyscallSucceeds());
+    ASSERT_THAT(fcntl(s.get(), F_SETFL, flags & ~O_NONBLOCK),
+                SyscallSucceeds());
+
+    std::atomic<bool> started = false;
+    int error = 0;
+    {
+      ScopedThread connecting([&] {
+        started = true;
+        if (RetryEINTR(connect)(s.get(), AsSockAddr(&listener.addr),
+                                listener.addrlen) != 0) {
+          error = errno;
+        }
+      });
+      while (!started) {
+      }
+      ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    }
+    if (error == 0) {
+      ASSERT_NO_ERRNO(Accept(listener.fd.get(), nullptr, nullptr));
+    } else {
+      // The disconnect came later, and ended the connect(). The errno differs
+      // between Linux versions.
+      ASSERT_THAT(error, ::testing::Not(AnyOf(EALREADY, EINPROGRESS)));
+    }
+  }
+}
+
+// The next send or receive reports the connection that was ended, once.
+TEST_P(SimpleTcpSocketTest, DisconnectErrorFromSendAndReceive) {
+  BoundSocket listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  for (const bool sending : {false, true}) {
+    const FileDescriptor s =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+    ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&listener.addr),
+                                    listener.addrlen),
+                SyscallSucceeds());
+    ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    char c = 0;
+    const auto call = [&] {
+      return sending ? send(s.get(), &c, 1, MSG_NOSIGNAL)
+                     : recv(s.get(), &c, 1, 0);
+    };
+    EXPECT_THAT(call(), SyscallFailsWithErrno(ECONNRESET));
+    EXPECT_THAT(call(), SyscallFailsWithErrno(sending ? EPIPE : ENOTCONN));
+    EXPECT_EQ(SocketError(s.get()), 0);
+  }
+}
+
+// WaitUntilBlocked waits until the given thread of this process sleeps.
+void WaitUntilBlocked(pid_t tid) {
+  const std::string path = absl::StrCat("/proc/self/task/", tid, "/stat");
+  const absl::Time deadline = absl::Now() + absl::Seconds(20);
+  std::string stat;
+  do {
+    ASSERT_LT(absl::Now(), deadline) << stat;
+    ASSERT_NO_ERRNO(GetContents(path, &stat));
+    // The state comes after the name, which is in parentheses.
+  } while (!absl::StrContains(stat, ") S "));
+}
+
+// A call that blocks on one connection does not go on with the next one.
+TEST_P(SimpleTcpSocketTest, DisconnectAndConnectDuringBlockedCall) {
+  // With hostinet, the sentry calls the host again and does not know that the
+  // socket has a new connection.
+  SKIP_IF(IsRunningWithHostinet());
+  if (!IsRunningOnGvisor()) {
+    const KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    // Linux checks for this since 6.6.
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 6));
+  }
+
+  BoundSocket listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  BoundSocket other_listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  // This does not fit in the socket buffers.
+  std::vector<char> data(8 << 20, 'a');
+  std::vector<char> received(1 << 10);
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  const FileDescriptor rfd(pipe_fds[0]), wfd(pipe_fds[1]);
+
+  struct {
+    const char* name;
+    bool sends;
+    std::function<ssize_t(int)> call;
+  } calls[] = {
+      {"read", false,
+       [&](int fd) { return read(fd, received.data(), received.size()); }},
+      {"recv", false,
+       [&](int fd) {
+         return recv(fd, received.data(), received.size(), MSG_WAITALL);
+       }},
+      {"splice", false,
+       [&](int fd) { return splice(fd, nullptr, wfd.get(), nullptr, 1, 0); }},
+      {"write", true,
+       [&](int fd) { return write(fd, data.data(), data.size()); }},
+      {"send", true,
+       [&](int fd) {
+         return send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+       }},
+  };
+  for (const auto& call : calls) {
+    SCOPED_TRACE(call.name);
+    for (int i = 0; i < 50; ++i) {
+      const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(
+          Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+      ASSERT_NO_FATAL_FAILURE(SetTimeouts(s.get()));
+      ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&listener.addr),
+                                      listener.addrlen),
+                  SyscallSucceeds());
+      const FileDescriptor first = ASSERT_NO_ERRNO_AND_VALUE(
+          Accept(listener.fd.get(), nullptr, nullptr));
+      FileDescriptor second;
+      {
+        std::atomic<pid_t> tid = 0;
+        ScopedThread blocked([&] {
+          tid = gettid();
+          const ssize_t n = call.call(s.get());
+          if (!call.sends) {
+            EXPECT_THAT(n, SyscallFailsWithErrno(EPIPE));
+          }
+        });
+        while (tid == 0) {
+        }
+        ASSERT_NO_FATAL_FAILURE(WaitUntilBlocked(tid));
+        ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+        ASSERT_THAT(
+            RetryEINTR(connect)(s.get(), AsSockAddr(&other_listener.addr),
+                                other_listener.addrlen),
+            SyscallSucceeds());
+        // Linux can delay the end of the handshake until there is data.
+        ASSERT_THAT(RetryEINTR(send)(s.get(), "c", 1, MSG_NOSIGNAL),
+                    SyscallSucceedsWithValue(1));
+        second = ASSERT_NO_ERRNO_AND_VALUE(
+            Accept(other_listener.fd.get(), nullptr, nullptr));
+        if (!call.sends) {
+          ASSERT_THAT(WriteFd(second.get(), "b", 1),
+                      SyscallSucceedsWithValue(1));
+        }
+      }
+      // The new connection still works, and has no data of the old one.
+      char c;
+      if (!call.sends) {
+        ASSERT_THAT(RetryEINTR(recv)(s.get(), &c, 1, 0),
+                    SyscallSucceedsWithValue(1));
+        EXPECT_EQ(c, 'b');
+      }
+      ASSERT_THAT(RetryEINTR(recv)(second.get(), &c, 1, 0),
+                  SyscallSucceedsWithValue(1));
+      ASSERT_EQ(c, 'c');
+      ASSERT_THAT(recv(second.get(), &c, 1, MSG_DONTWAIT),
+                  SyscallFailsWithErrno(EAGAIN));
+    }
+  }
+}
+
+// A disconnected socket can be bound again, to another address.
+TEST(TcpDisconnectTest, BindOtherAddress) {
+  const auto address = [](const char* ip, uint16_t port) {
+    sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_port = port};
+    TEST_CHECK(inet_pton(AF_INET6, ip, &addr.sin6_addr) == 1);
+    return addr;
+  };
+  const auto bind_to = [](int fd, const sockaddr_in6& addr) {
+    return bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+  };
+  const auto expect_address = [](int fd, const sockaddr_in6& want) {
+    sockaddr_in6 got = {};
+    socklen_t len = sizeof(got);
+    ASSERT_THAT(getsockname(fd, reinterpret_cast<sockaddr*>(&got), &len),
+                SyscallSucceeds());
+    EXPECT_EQ(memcmp(&got.sin6_addr, &want.sin6_addr, sizeof(in6_addr)), 0);
+  };
+  const sockaddr_in6 v4 = address("::ffff:127.0.0.1", 0);
+  const sockaddr_in6 v6 = address("::1", 0);
+  // Returns a socket that is bound to addr, and then disconnected.
+  const auto disconnected =
+      [&](const sockaddr_in6& addr) -> PosixErrorOr<FileDescriptor> {
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor s,
+                           Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    if (bind_to(s.get(), addr) != 0 || listen(s.get(), 1) != 0 ||
+        Disconnect(s.get()) != 0) {
+      return PosixError(errno, "bind, listen or disconnect failed");
+    }
+    return s;
+  };
+
+  {
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(disconnected(v4));
+    EXPECT_THAT(bind_to(s.get(), v6), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v6));
+  }
+  {
+    // The first bind() made the socket IPv6-only.
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(disconnected(v6));
+    EXPECT_THAT(bind_to(s.get(), v4), SyscallFailsWithErrno(EINVAL));
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v6));
+  }
+  {
+    // A bind() that fails because of the port does not leave an address.
+    const FileDescriptor other =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    ASSERT_THAT(bind_to(other.get(), v6), SyscallSucceeds());
+    sockaddr_in6 used;
+    socklen_t len = sizeof(used);
+    ASSERT_THAT(
+        getsockname(other.get(), reinterpret_cast<sockaddr*>(&used), &len),
+        SyscallSucceeds());
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(disconnected(v6));
+    EXPECT_THAT(bind_to(s.get(), used), SyscallFailsWithErrno(EADDRINUSE));
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), address("::", 0)));
+    EXPECT_THAT(bind_to(s.get(), v6), SyscallSucceeds());
+  }
 }
 
 // Disconnect sockets while the peer sends, so that segments arrive during and

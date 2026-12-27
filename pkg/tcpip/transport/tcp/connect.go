@@ -543,7 +543,7 @@ func (h *handshake) handleSegment(s *segment) tcpip.Error {
 // +checklocksexclude:h.ep.pendingProcessingMu
 func (h *handshake) processSegments() tcpip.Error {
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := h.ep.segmentQueue.dequeue()
+		s := h.ep.dequeueSegmentLocked()
 		if s == nil {
 			return nil
 		}
@@ -1183,13 +1183,13 @@ func (e *Endpoint) transitionToStateCloseLocked() {
 // segment to any other listening endpoint. We reply with RST if we cannot find
 // one.
 func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
-	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, e.TransportEndpointInfo.ID, s.pkt.NICID)
-	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.Local.Addr().Unmap().Is4() {
+	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, s.id, s.pkt.NICID)
+	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && s.id.Local.Addr().Unmap().Is4() {
 		// Dual-stack socket, try IPv4.
 		ep = e.stack.FindTransportEndpoint(
 			header.IPv4ProtocolNumber,
 			e.TransProto,
-			e.TransportEndpointInfo.ID,
+			s.id,
 			s.pkt.NICID,
 		)
 	}
@@ -1207,6 +1207,38 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 	if ep := ep.(*Endpoint); ep.enqueueSegment(s) {
 		ep.notifyProcessor()
 	}
+}
+
+// dequeueSegmentLocked returns the next inbound segment for the current ID of
+// the endpoint. Another endpoint can still pass on a segment that it matched to
+// this endpoint before a disconnect. Such a segment is delivered again.
+//
+// +checklocks:e.mu
+// +checklocksexclude:e.segmentQueue.mu
+func (e *Endpoint) dequeueSegmentLocked() *segment {
+	for {
+		s := e.segmentQueue.dequeue()
+		if s == nil || e.matchesIDLocked(s.id) {
+			return s
+		}
+		e.tryDeliverSegmentFromClosedEndpoint(s)
+		s.DecRef()
+	}
+}
+
+// matchesIDLocked returns whether a packet with the given ID, that was matched to
+// this endpoint, is for the current connection or listener.
+//
+// +checklocks:e.mu
+func (e *Endpoint) matchesIDLocked(id stack.TransportEndpointID) bool {
+	if e.disconnects.Load() == 0 {
+		return true
+	}
+	if e.EndpointState() != StateListen {
+		return id == e.TransportEndpointInfo.ID
+	}
+	local := e.TransportEndpointInfo.ID.Local
+	return id.Local.Port() == local.Port() && (!local.Addr().IsValid() || id.Local.Addr() == local.Addr())
 }
 
 // Drain segment queue from the endpoint and try to re-match the segment to a
@@ -1297,7 +1329,7 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if state := e.EndpointState(); state.closed() || state == StateTimeWait || state == StateError {
 			return nil
 		}
-		s := e.segmentQueue.dequeue()
+		s := e.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}
@@ -1533,7 +1565,7 @@ func (e *Endpoint) handshakeFailed(err tcpip.Error) {
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()) {
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := e.segmentQueue.dequeue()
+		s := e.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}

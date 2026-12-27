@@ -460,10 +460,14 @@ type Endpoint struct {
 
 	// disconnects counts the calls to Disconnect that ended a connection or a
 	// connection attempt. An endpoint can only connect again after one, so the
-	// count also identifies a connection attempt.
+	// count also identifies a connection attempt. It only changes with mu held.
+	disconnects atomicbitops.Uint32
+
+	// disconnectedRetransmits is the number of retransmits before the last
+	// disconnect.
 	//
 	// +checklocks:mu
-	disconnects uint32
+	disconnectedRetransmits uint64
 
 	// h stores a reference to the current handshake state if the endpoint is in
 	// the SYN-SENT or SYN-RECV states, in which case endpoint == endpoint.h.ep.
@@ -1532,6 +1536,9 @@ func (e *Endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	e.LockUser()
 	defer e.UnlockUser()
 
+	if err := e.checkConnectionIDLocked(opts.ConnectionID); err != nil {
+		return tcpip.ReadResult{}, err
+	}
 	if err := e.checkReadLocked(); err != nil {
 		if _, ok := err.(*tcpip.ErrClosedForReceive); ok {
 			e.stats.ReadErrors.ReadClosed.Increment()
@@ -1632,6 +1639,12 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 			}
 			return &tcpip.ErrClosedForReceive{}
 		}
+		if s == StateInitial || s == StateBound {
+			// Report the connection that Disconnect ended.
+			if err := e.lastErrorLocked(); err != nil {
+				return err
+			}
+		}
 		e.stats.ReadErrors.NotConnected.Increment()
 		return &tcpip.ErrNotConnected{}
 	}
@@ -1657,6 +1670,12 @@ func (e *Endpoint) isEndpointWritableLocked() (int, tcpip.Error) {
 	switch s := e.EndpointState(); {
 	case s == StateError:
 		if err := e.hardErrorLocked(); err != nil {
+			return 0, err
+		}
+		return 0, &tcpip.ErrClosedForSend{}
+	case s == StateInitial || s == StateBound:
+		// Report the connection that Disconnect ended.
+		if err := e.lastErrorLocked(); err != nil {
 			return 0, err
 		}
 		return 0, &tcpip.ErrClosedForSend{}
@@ -1737,9 +1756,16 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 		return nil, 0, err
 	}
 
+	disconnects := e.disconnects.Load()
 	buf, err := e.readFromPayloader(p, opts, avail)
 	if err != nil {
 		return nil, 0, err
+	}
+	if e.disconnects.Load() != disconnects {
+		// The locks were released. Do not send the data on a later connection.
+		e.stats.WriteErrors.WriteClosed.Increment()
+		buf.Release()
+		return nil, 0, &tcpip.ErrClosedForSend{}
 	}
 
 	// Do not queue zero length segments.
@@ -1785,6 +1811,10 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 
 	e.LockUser()
 	defer e.UnlockUser()
+
+	if err := e.checkConnectionIDLocked(opts.ConnectionID); err != nil {
+		return 0, err
+	}
 
 	// Return if either we didn't queue anything or if an error occurred while
 	// attempting to queue data.
@@ -2337,7 +2367,7 @@ func (e *Endpoint) getTCPInfo() tcpip.TCPInfoOption {
 	info := tcpip.TCPInfoOption{
 		Timestamps:    e.SendTSOk,
 		SACKPermitted: e.SACKPermitted,
-		TotalRetrans:  uint32(e.stats.SendErrors.Retransmits.Value()),
+		TotalRetrans:  uint32(e.stats.SendErrors.Retransmits.Value() - e.disconnectedRetransmits),
 	}
 	if state := e.EndpointState(); state.internal() {
 		info.State = tcpip.EndpointState(StateClose)
@@ -2436,8 +2466,9 @@ func (e *Endpoint) checkV4MappedLocked(addr tcpip.FullAddress, bind bool) (tcpip
 
 // Disconnect implements tcpip.Endpoint.Disconnect. It resets the connection, or
 // stops listening, and drops the queued data. The endpoint can then connect or
-// listen again. Like Linux, it keeps the socket options, and the local address
-// and port that were chosen by the caller of Bind.
+// listen again. Like Linux, it keeps the local address and port that were chosen
+// by the caller of Bind, and the socket options except TCP_MAXSEG and
+// TCP_WINDOW_CLAMP.
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
@@ -2454,7 +2485,7 @@ func (e *Endpoint) Disconnect() tcpip.Error {
 		e.shutdownFlags = 0
 		return nil
 	}
-	e.disconnects++
+	e.disconnects.Add(1)
 	switch state {
 	case StateConnecting, StateSynSent:
 		lastError = &tcpip.ErrConnectionReset{}
@@ -2503,8 +2534,10 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 	e.lastOutOfWindowAckTime = tcpip.MonotonicTime{}
 	e.finWait2Timer = nil
 	e.isConnectNotified = false
+	e.userMSS = 0
+	e.windowClamp = 0
+	e.disconnectedRetransmits = e.stats.SendErrors.Retransmits.Value()
 	e.shutdownFlags = 0
-	e.connectionDirectionState.Store(uint32(connDirectionStateOpen))
 	// A checkpoint can set these for a connection that it cannot restore.
 	e.closed = false
 	e.terminateAtRestore = false
@@ -2521,6 +2554,8 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 	e.sndQueueInfo.SndClosed = false
 	e.sndQueueInfo.SndMTU = math.MaxInt32
 	e.sndQueueInfo.sndQueueMu.Unlock()
+	// Readiness can set these until RcvClosed and SndClosed are cleared.
+	e.connectionDirectionState.Store(uint32(connDirectionStateOpen))
 
 	e.keepalive.Lock()
 	e.keepalive.unacked = 0
@@ -2538,7 +2573,9 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 	if e.fixedBindPort {
 		// The port was released when the connection failed.
 		e.fixedBindPort = false
-		return e.bindLocked(tcpip.FullAddress{NIC: nicID, Addr: e.BindAddr, Port: port})
+		addr := tcpip.FullAddress{NIC: nicID, Addr: e.BindAddr, Port: port}
+		e.BindAddr = netip.Addr{}
+		return e.bindLocked(addr)
 	}
 	if e.BindAddr.IsValid() {
 		addr, _, err := e.checkV4MappedLocked(tcpip.FullAddress{Addr: e.BindAddr}, true /* bind */)
@@ -2575,6 +2612,7 @@ func (e *Endpoint) rebindLocked(port uint16) tcpip.Error {
 			BindToDevice: e.boundBindToDevice,
 		}
 		if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
+			e.stack.Stats().TCP.FailedPortReservations.Increment()
 			e.releasePortLocked()
 			e.fixedBindPort = false
 			e.TransportEndpointInfo.ID = stack.TransportEndpointID{}
@@ -2606,6 +2644,24 @@ func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	return e.connectLocked(addr)
 }
 
+// ConnectionID returns an ID that changes when the endpoint is disconnected. A
+// caller that blocks passes it to Read and Write, so that it does not go on with
+// a later connection.
+func (e *Endpoint) ConnectionID() uint32 {
+	return e.disconnects.Load() + 1
+}
+
+// checkConnectionIDLocked returns an error if the endpoint was disconnected
+// after it had the given ID.
+//
+// +checklocks:e.mu
+func (e *Endpoint) checkConnectionIDLocked(id uint32) tcpip.Error {
+	if id != 0 && id != e.ConnectionID() {
+		return &tcpip.ErrClosedForSend{}
+	}
+	return nil
+}
+
 // ConnectAttempt is like Connect, but it also returns an ID of the connection
 // attempt that it started, or that was already in progress, for ConnectResult.
 //
@@ -2614,7 +2670,7 @@ func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 func (e *Endpoint) ConnectAttempt(addr tcpip.FullAddress) (uint32, tcpip.Error) {
 	e.LockUser()
 	defer e.UnlockUser()
-	return e.disconnects, e.connectLocked(addr)
+	return e.disconnects.Load(), e.connectLocked(addr)
 }
 
 // ConnectResult returns the result of a connection attempt to addr, after the
@@ -2626,8 +2682,8 @@ func (e *Endpoint) ConnectAttempt(addr tcpip.FullAddress) (uint32, tcpip.Error) 
 func (e *Endpoint) ConnectResult(attempt uint32, addr tcpip.FullAddress) tcpip.Error {
 	e.LockUser()
 	defer e.UnlockUser()
-	if e.disconnects != attempt {
-		return &tcpip.ErrConnectionAborted{}
+	if e.disconnects.Load() != attempt {
+		return &tcpip.ErrClosedForSend{}
 	}
 	if e.EndpointState().connected() {
 		// Every caller that waited for this attempt gets its result.
@@ -2848,6 +2904,12 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(r.LocalAddress(), e.TransportEndpointInfo.ID.Local.Port())
 	e.TransportEndpointInfo.ID.Remote = netip.AddrPortFrom(r.RemoteAddress(), addr.Port)
 
+	if handshake {
+		// Drop an error from before a disconnect. Do it before the endpoint is
+		// registered, because it can get a new error after that.
+		e.lastErrorLocked()
+	}
+
 	oldState := e.EndpointState()
 	e.setEndpointState(StateConnecting)
 	if err := e.registerEndpoint(addr, netProto, r.NICID()); err != nil {
@@ -2908,9 +2970,6 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		e.ops.SetSendBufferSize(e.computeTCPSendBufferSize(), false /* notify */)
 		return &tcpip.ErrConnectStarted{}
 	}
-
-	// Drop an error from before a disconnect.
-	e.lastErrorLocked()
 
 	// Start a new handshake.
 	h := e.newHandshake()
@@ -3176,7 +3235,16 @@ func (e *Endpoint) Bind(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.LockUser()
 	defer e.UnlockUser()
 
-	return e.bindLocked(addr)
+	err = e.bindLocked(addr)
+	switch err.(type) {
+	case *tcpip.ErrPortInUse, *tcpip.ErrNoPortAvailable:
+		// Like Linux, do not go back to the address that a disconnected endpoint
+		// keeps.
+		e.TransportEndpointInfo.ID.Local = netip.AddrPort{}
+		e.BindAddr = netip.Addr{}
+		e.boundNICID = 0
+	}
+	return err
 }
 
 // +checklocks:e.mu
@@ -3188,10 +3256,20 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return &tcpip.ErrAlreadyBound{}
 	}
 
+	// The new address replaces the one that a disconnected endpoint keeps, if
+	// any. So it can be of another address family.
+	oldLocal := e.TransportEndpointInfo.ID.Local
+	info := e.TransportEndpointInfo
+	info.ID.Local = netip.AddrPort{}
+
 	bindAddr := addr.Addr
-	addr, netProto, err := e.checkV4MappedLocked(addr, true /* bind */)
+	addr, netProto, err := info.AddrNetProtoLocked(addr, e.ops.GetV6Only(), true /* bind */)
 	if err != nil {
 		return err
+	}
+	if addr.Addr.Is4() && oldLocal.Addr().Is6() {
+		// Linux makes a socket IPv6-only when it is bound to an IPv6 address.
+		return &tcpip.ErrInvalidEndpointState{}
 	}
 
 	netProtos := []tcpip.NetworkProtocolNumber{netProto}
@@ -3241,6 +3319,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	})
 	if err != nil {
 		e.stack.Stats().TCP.FailedPortReservations.Increment()
+		e.TransportEndpointInfo.ID.Local = oldLocal
 		return err
 	}
 
@@ -3321,10 +3400,16 @@ func (e *Endpoint) enqueueSegment(s *segment) bool {
 }
 
 func (e *Endpoint) onICMPError(id stack.TransportEndpointID, err tcpip.Error, transErr stack.TransportError, pkt *stack.PacketBuffer) {
-	// Update last error first.
-	e.lastErrorMu.Lock()
-	e.lastError = err
-	e.lastErrorMu.Unlock()
+	setLastError := func() {
+		e.lastErrorMu.Lock()
+		e.lastError = err
+		e.lastErrorMu.Unlock()
+	}
+	connecting := e.EndpointState().connecting()
+	if !connecting {
+		// Update last error first.
+		setLastError()
+	}
 
 	var recvErr bool
 	switch pkt.NetworkProtocolNumber {
@@ -3357,8 +3442,14 @@ func (e *Endpoint) onICMPError(id stack.TransportEndpointID, err tcpip.Error, tr
 		})
 	}
 
-	if e.EndpointState().connecting() {
+	if connecting {
 		e.mu.Lock()
+		if !e.matchesIDLocked(id) {
+			// The connection that the error is for was disconnected.
+			e.mu.Unlock()
+			return
+		}
+		setLastError()
 		if !e.EndpointState().connecting() {
 			e.mu.Unlock()
 			return
@@ -3384,6 +3475,11 @@ func (e *Endpoint) onICMPError(id stack.TransportEndpointID, err tcpip.Error, tr
 // HandleError implements stack.TransportEndpoint.
 func (e *Endpoint) HandleError(id stack.TransportEndpointID, transErr stack.TransportError, pkt *stack.PacketBuffer) {
 	handlePacketTooBig := func(mtu uint32) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if !e.matchesIDLocked(id) {
+			return
+		}
 		e.sndQueueInfo.sndQueueMu.Lock()
 		update := false
 		if v := int(mtu); v < e.sndQueueInfo.SndMTU {
@@ -3392,12 +3488,8 @@ func (e *Endpoint) HandleError(id stack.TransportEndpointID, transErr stack.Tran
 		}
 		newMTU := e.sndQueueInfo.SndMTU
 		e.sndQueueInfo.sndQueueMu.Unlock()
-		if update {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			if e.snd != nil {
-				e.snd.updateMaxPayloadSize(newMTU, 1 /* count */)
-			}
+		if update && e.snd != nil {
+			e.snd.updateMaxPayloadSize(newMTU, 1 /* count */)
 		}
 	}
 

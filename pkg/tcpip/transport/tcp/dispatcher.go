@@ -290,7 +290,7 @@ func handleListen(ep *Endpoint) {
 	}
 
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := ep.segmentQueue.dequeue()
+		s := ep.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}

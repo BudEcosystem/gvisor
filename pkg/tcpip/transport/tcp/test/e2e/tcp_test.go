@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/header/parse"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -317,7 +318,7 @@ func TestConnectResultAfterDisconnect(t *testing.T) {
 	if err := ep.Disconnect(); err != nil {
 		t.Fatalf("ep.Disconnect(): %s", err)
 	}
-	checkResult("first disconnected", firstAttempt, first, &tcpip.ErrConnectionAborted{})
+	checkResult("first disconnected", firstAttempt, first, &tcpip.ErrClosedForSend{})
 	if got, want := tcp.EndpointState(ep.State()), tcp.StateInitial; got != want {
 		t.Errorf("got endpoint state = %s, want = %s", got, want)
 	}
@@ -349,11 +350,238 @@ func TestConnectResultAfterDisconnect(t *testing.T) {
 		t.Fatal("timed out waiting for the connection")
 	}
 
-	checkResult("first replaced", firstAttempt, first, &tcpip.ErrConnectionAborted{})
+	checkResult("first replaced", firstAttempt, first, &tcpip.ErrClosedForSend{})
 	checkResult("second", secondAttempt, second, nil)
 	checkResult("joined second", joinedAttempt, second, nil)
 	if d := cmp.Diff(&tcpip.ErrAlreadyConnected{}, ep.Connect(second)); d != "" {
 		t.Errorf("Connect(...) while connected mismatch (-want +got):\n%s", d)
+	}
+}
+
+// connectAttempt starts a connection attempt on c.EP and returns its SYN.
+func connectAttempt(t *testing.T, c *context.Context, port uint16) header.TCP {
+	t.Helper()
+	err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: port})
+	if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+		t.Fatalf("Connect(...) mismatch (-want +got):\n%s", d)
+	}
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.DstPort(port), checker.TCPFlags(header.TCPFlagSyn)))
+	return header.TCP(bytes.Clone(header.IPv4(syn.AsSlice()).Payload()))
+}
+
+// finishConnect answers the SYN of connectAttempt.
+func finishConnect(t *testing.T, c *context.Context, syn header.TCP) {
+	t.Helper()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: syn.DestinationPort(),
+		DstPort: syn.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  context.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(syn.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(checker.DstPort(syn.DestinationPort()), checker.TCPFlags(header.TCPFlagAck)))
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
+		t.Fatalf("got endpoint state = %s, want = %s", got, want)
+	}
+}
+
+// Segments and ICMP errors for a connection can still arrive after a disconnect,
+// if the endpoint was looked up before it. They do not change the next one.
+func TestLatePacketsAfterDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+	oldID := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(context.StackAddr, c.Port),
+		Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+	}
+	if err := c.EP.Disconnect(); err != nil {
+		t.Fatalf("c.EP.Disconnect(): %s", err)
+	}
+	rst := c.GetPacket()
+	defer rst.Release()
+	checker.IPv4(t, rst, checker.TCP(checker.DstPort(context.TestPort), checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+
+	const newPort = context.TestPort + 1
+	syn := connectAttempt(t, c, newPort)
+	late := func(flags header.TCPFlags) *stack.PacketBuffer {
+		segment := c.BuildSegment(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: oldID.Local.Port(),
+			Flags:   flags,
+			SeqNum:  context.TestInitialSequenceNumber + 1,
+			AckNum:  c.IRS.Add(1),
+			RcvWnd:  30000,
+		})
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: segment})
+		pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
+		pkt.NICID = 1
+		if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
+			t.Fatal("no IPv4 header")
+		}
+		if !parse.TCP(pkt) {
+			t.Fatal("no TCP header")
+		}
+		return pkt
+	}
+
+	protocol := c.Stack().TransportProtocolInstance(tcp.ProtocolNumber).(interface {
+		QueuePacket(stack.TransportEndpoint, stack.TransportEndpointID, *stack.PacketBuffer)
+	})
+	for _, flags := range []header.TCPFlags{header.TCPFlagSyn, header.TCPFlagAck, header.TCPFlagSyn | header.TCPFlagAck, header.TCPFlagRst | header.TCPFlagAck} {
+		pkt := late(flags)
+		protocol.QueuePacket(c.EP.(stack.TransportEndpoint), oldID, pkt)
+		pkt.DecRef()
+		if !flags.Contains(header.TCPFlagRst) {
+			// The answer is the same as without an endpoint.
+			answer := c.GetPacket()
+			checker.IPv4(t, answer, checker.TCP(checker.DstPort(context.TestPort), checker.SrcPort(oldID.Local.Port())))
+			if got := header.TCP(header.IPv4(answer.AsSlice()).Payload()).Flags(); !got.Contains(header.TCPFlagRst) {
+				t.Errorf("got flags = %s in the answer to a late segment with flags %s, want RST", got, flags)
+			}
+			answer.Release()
+		}
+	}
+	for _, transErr := range []stack.TransportError{icmpv4DestinationPortUnreachable{}, icmpv4PacketTooBig{}} {
+		pkt := late(header.TCPFlagAck)
+		c.EP.(stack.TransportEndpoint).HandleError(oldID, transErr, pkt)
+		pkt.DecRef()
+	}
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateSynSent; got != want {
+		t.Fatalf("got endpoint state = %s, want = %s", got, want)
+	}
+
+	finishConnect(t, c, syn)
+	if d := cmp.Diff(nil, c.EP.LastError()); d != "" {
+		t.Errorf("LastError() mismatch (-want +got):\n%s", d)
+	}
+	// An MTU of 100 would split this data.
+	var r bytes.Reader
+	r.Reset(make([]byte, 400))
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	data := c.GetPacket()
+	defer data.Release()
+	checker.IPv4(t, data, checker.PayloadLen(header.TCPMinimumSize+400), checker.TCP(checker.DstPort(newPort)))
+}
+
+type icmpv4DestinationPortUnreachable struct{}
+
+func (icmpv4DestinationPortUnreachable) Origin() tcpip.SockErrOrigin {
+	return tcpip.SockExtErrorOriginICMP
+}
+func (icmpv4DestinationPortUnreachable) Type() uint8  { return uint8(header.ICMPv4DstUnreachable) }
+func (icmpv4DestinationPortUnreachable) Code() uint8  { return uint8(header.ICMPv4PortUnreachable) }
+func (icmpv4DestinationPortUnreachable) Info() uint32 { return 0 }
+func (icmpv4DestinationPortUnreachable) Kind() stack.TransportErrorKind {
+	return stack.DestinationPortUnreachableTransportError
+}
+
+type icmpv4PacketTooBig struct{}
+
+func (icmpv4PacketTooBig) Origin() tcpip.SockErrOrigin { return tcpip.SockExtErrorOriginICMP }
+func (icmpv4PacketTooBig) Type() uint8                 { return uint8(header.ICMPv4DstUnreachable) }
+func (icmpv4PacketTooBig) Code() uint8                 { return uint8(header.ICMPv4FragmentationNeeded) }
+func (icmpv4PacketTooBig) Info() uint32                { return 100 }
+func (icmpv4PacketTooBig) Kind() stack.TransportErrorKind {
+	return stack.PacketTooBigTransportError
+}
+
+// reconnectingPayloader calls reconnect when Write reads its data.
+type reconnectingPayloader struct {
+	bytes.Reader
+	reconnect func()
+}
+
+func (p *reconnectingPayloader) Read(b []byte) (int, error) {
+	if p.reconnect != nil {
+		p.reconnect()
+		p.reconnect = nil
+	}
+	return p.Reader.Read(b)
+}
+
+// A read or write that started on one connection does not go on with the next.
+func TestReadWriteAcrossDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+	ep := c.EP.(*tcp.Endpoint)
+	const newPort = context.TestPort + 1
+	oldConnection := ep.ConnectionID()
+
+	// Write copies the data without the endpoint lock.
+	p := reconnectingPayloader{reconnect: func() {
+		if err := ep.Disconnect(); err != nil {
+			t.Fatalf("ep.Disconnect(): %s", err)
+		}
+		rst := c.GetPacket()
+		defer rst.Release()
+		checker.IPv4(t, rst, checker.TCP(checker.DstPort(context.TestPort), checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+		finishConnect(t, c, connectAttempt(t, c, newPort))
+	}}
+	p.Reset([]byte("old"))
+	n, err := ep.Write(&p, tcpip.WriteOptions{})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); n != 0 || d != "" {
+		t.Errorf("Write(...) during a disconnect = %d, mismatch (-want +got):\n%s", n, d)
+	}
+
+	// The next calls of an operation that blocks.
+	var old bytes.Reader
+	old.Reset([]byte("old"))
+	n, err = ep.Write(&old, tcpip.WriteOptions{ConnectionID: oldConnection})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); n != 0 || d != "" {
+		t.Errorf("Write(...) with an old ID = %d, mismatch (-want +got):\n%s", n, d)
+	}
+	c.CheckNoPacketTimeout("old data on the new connection", 50*time.Millisecond)
+	_, err = ep.Read(io.Discard, tcpip.ReadOptions{ConnectionID: oldConnection})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); d != "" {
+		t.Errorf("Read(...) with an old ID mismatch (-want +got):\n%s", d)
+	}
+	for _, id := range []uint32{0, ep.ConnectionID()} {
+		_, err = ep.Read(io.Discard, tcpip.ReadOptions{ConnectionID: id})
+		if d := cmp.Diff(&tcpip.ErrWouldBlock{}, err); d != "" {
+			t.Errorf("Read(...) with ID %d mismatch (-want +got):\n%s", id, d)
+		}
+	}
+}
+
+// TCP_INFO only counts the retransmits of the current connection.
+func TestDisconnectClearsRetransmits(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	retransmits := func() uint32 {
+		t.Helper()
+		var info tcpip.TCPInfoOption
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+		}
+		return info.TotalRetrans
+	}
+	connectAttempt(t, c, context.TestPort)
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+	if err := testutil.Poll(func() error {
+		if retransmits() == 0 {
+			return fmt.Errorf("the retransmitted SYN is not counted")
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EP.Disconnect(); err != nil {
+		t.Fatalf("c.EP.Disconnect(): %s", err)
+	}
+	if got := retransmits(); got != 0 {
+		t.Errorf("got %d retransmits after a disconnect, want 0", got)
 	}
 }
 
