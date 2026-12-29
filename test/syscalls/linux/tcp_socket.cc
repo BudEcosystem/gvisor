@@ -3762,6 +3762,17 @@ TEST_P(SimpleTcpSocketTest, DisconnectAccepted) {
   ASSERT_THAT(Disconnect(accepted.get()), SyscallSucceeds());
   char c;
   EXPECT_THAT(ReadFd(client.get(), &c, 1), SyscallFailsWithErrno(ECONNRESET));
+
+  // The listener was bound to an address, so the socket keeps it.
+  sockaddr_storage local = {};
+  socklen_t locallen = sizeof(local);
+  ASSERT_THAT(getsockname(accepted.get(), AsSockAddr(&local), &locallen),
+              SyscallSucceeds());
+  // The port is only released. Linux still returns it.
+  ASSERT_NO_ERRNO(SetAddrPort(GetParam(), &local, 0));
+  sockaddr_storage want = listener.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(GetParam(), &want, 0));
+  EXPECT_EQ(memcmp(&local, &want, locallen), 0);
   ConnectAndExchange(accepted.get(), listener2);
 }
 
@@ -4119,19 +4130,77 @@ TEST(TcpDisconnectTest, BindOtherAddress) {
         RetryEINTR(connect)(s.get(), reinterpret_cast<const sockaddr*>(&to),
                             sizeof(to)),
         SyscallSucceeds());
-    EXPECT_THAT(Disconnect(s.get()), SyscallSucceeds());
+
+    // The socket was bound to an address, so it keeps the address that this
+    // connection selected. Linux can select another one than 127.0.0.1.
+    sockaddr_in6 selected = {};
+    socklen_t len = sizeof(selected);
+    ASSERT_THAT(getsockname(s.get(), AsSockAddr(&selected), &len),
+                SyscallSucceeds());
+    EXPECT_TRUE(IN6_IS_ADDR_V4MAPPED(&selected.sin6_addr));
+    ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), selected));
+    ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), selected));
   }
   {
-    // The socket can listen again on the kept IPv4 address.
+    // That is also the case if it was bound to the wildcard address since.
+    const BoundSocket listener =
+        ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(AF_INET6, 1));
     const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(disconnected(v4));
+    ASSERT_THAT(bind_to(s.get(), address("::", 0)), SyscallSucceeds());
+    ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), address("::", 0)));
+    ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&listener.addr),
+                                    listener.addrlen),
+                SyscallSucceeds());
+    ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v6));
+  }
+  {
+    // listen() on the kept IPv6 address does not set IPV6_V6ONLY again.
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(disconnected(v6));
+    ASSERT_THAT(set_v6only(s.get(), 0), SyscallSucceeds());
+    ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
+    EXPECT_EQ(v6only(s.get()), 0);
+    ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v6));
+    ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+    EXPECT_EQ(v6only(s.get()), 0);
+    EXPECT_THAT(bind_to(s.get(), v4), SyscallSucceeds());
+  }
+  for (const bool wildcard : {false, true}) {
+    // The socket can listen again on the kept IPv4 address, but it does not
+    // accept connections if it is IPv6-only.
+    SCOPED_TRACE(absl::StrCat("wildcard ", wildcard));
+    const FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(
+        disconnected(wildcard ? address("::ffff:0.0.0.0", 0) : v4));
     EXPECT_EQ(v6only(s.get()), 0);
     ASSERT_THAT(set_v6only(s.get(), 1), SyscallSucceeds());
+    const auto connect_to_listener = [&](const char* ip) {
+      sockaddr_in6 to = {};
+      socklen_t len = sizeof(to);
+      TEST_PCHECK(getsockname(s.get(), AsSockAddr(&to), &len) == 0);
+      to = address(ip, to.sin6_port);
+      const FileDescriptor client =
+          Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP).ValueOrDie();
+      return RetryEINTR(connect)(client.get(), AsSockAddr(&to), sizeof(to));
+    };
     for (int i = 0; i < 2; ++i) {
       ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
+      for (const char* ip : {"::ffff:127.0.0.1", "::1"}) {
+        EXPECT_THAT(connect_to_listener(ip),
+                    SyscallFailsWithErrno(ECONNREFUSED));
+      }
       ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
-      ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v4));
+      if (!wildcard) {
+        ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v4));
+      }
     }
     EXPECT_THAT(bind_to(s.get(), v4), SyscallFailsWithErrno(EINVAL));
+    ASSERT_THAT(set_v6only(s.get(), 0), SyscallSucceeds());
+    ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
+    EXPECT_THAT(connect_to_listener("::ffff:127.0.0.1"), SyscallSucceeds());
   }
   {
     // A bind() that fails because of the port does not leave an address.
