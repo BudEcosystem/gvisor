@@ -2467,8 +2467,8 @@ func (e *Endpoint) checkV4MappedLocked(addr tcpip.FullAddress, bind bool) (tcpip
 // Disconnect implements tcpip.Endpoint.Disconnect. It resets the connection, or
 // stops listening, and drops the queued data. The endpoint can then connect or
 // listen again. Like Linux, it keeps the local address and port that were chosen
-// by the caller of Bind, and the socket options except TCP_MAXSEG and
-// TCP_WINDOW_CLAMP.
+// by the caller of Bind, and the socket options except TCP_MAXSEG,
+// TCP_WINDOW_CLAMP and TCP_QUICKACK.
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
@@ -2481,8 +2481,7 @@ func (e *Endpoint) Disconnect() tcpip.Error {
 	state := e.EndpointState()
 	switch state {
 	case StateInitial, StateBound:
-		// Shutdown keeps its flags, although it fails in these states.
-		e.shutdownFlags = 0
+		e.resetOptionsLocked()
 		return nil
 	}
 	e.disconnects.Add(1)
@@ -2520,6 +2519,28 @@ func (e *Endpoint) Disconnect() tcpip.Error {
 	return err
 }
 
+// resetOptionsLocked resets what a disconnect resets in every state, even if the
+// endpoint was not connected or listening.
+//
+// +checklocks:e.mu
+func (e *Endpoint) resetOptionsLocked() {
+	e.userMSS = 0
+	e.windowClamp = 0
+	e.ops.SetQuickAckNoNotify(true)
+	// Shutdown keeps its flags even if it fails, because there is no connection.
+	e.shutdownFlags = 0
+}
+
+// dropLocalAddressLocked removes the local address that a disconnected endpoint
+// in StateInitial keeps.
+//
+// +checklocks:e.mu
+func (e *Endpoint) dropLocalAddressLocked() {
+	e.TransportEndpointInfo.ID.Local = netip.AddrPort{}
+	e.BindAddr = netip.Addr{}
+	e.boundNICID = 0
+}
+
 // reinitLocked returns a closed endpoint to the state it had before it was
 // connected or listening. port is the local port that it had.
 //
@@ -2534,10 +2555,8 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 	e.lastOutOfWindowAckTime = tcpip.MonotonicTime{}
 	e.finWait2Timer = nil
 	e.isConnectNotified = false
-	e.userMSS = 0
-	e.windowClamp = 0
 	e.disconnectedRetransmits = e.stats.SendErrors.Retransmits.Value()
-	e.shutdownFlags = 0
+	e.resetOptionsLocked()
 	// A checkpoint can set these for a connection that it cannot restore.
 	e.closed = false
 	e.terminateAtRestore = false
@@ -2578,7 +2597,8 @@ func (e *Endpoint) reinitLocked(port uint16) tcpip.Error {
 		return e.bindLocked(addr)
 	}
 	if e.BindAddr.IsValid() {
-		addr, _, err := e.checkV4MappedLocked(tcpip.FullAddress{Addr: e.BindAddr}, true /* bind */)
+		// IPV6_V6ONLY can be set after the bind to an IPv4 address.
+		addr, _, err := e.TransportEndpointInfo.AddrNetProtoLocked(tcpip.FullAddress{Addr: e.BindAddr}, false /* v6only */, true /* bind */)
 		if err != nil {
 			return err
 		}
@@ -2846,6 +2866,13 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	connectingAddr := addr.Addr
+
+	if e.EndpointState() == StateInitial && e.TransportEndpointInfo.ID.Local.Addr().Is6() && addr.Addr.Unmap().Is4() && !e.ops.GetV6Only() {
+		// The caller cleared IPV6_V6ONLY after a disconnect, to connect to an
+		// IPv4 address. The IPv6 address that the endpoint keeps cannot be used
+		// for that.
+		e.dropLocalAddressLocked()
+	}
 
 	addr, netProto, err := e.checkV4MappedLocked(addr, false /* bind */)
 	if err != nil {
@@ -3235,18 +3262,23 @@ func (e *Endpoint) Bind(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.LockUser()
 	defer e.UnlockUser()
 
+	if e.NetProto == header.IPv6ProtocolNumber && addr.Addr.Unmap().Is4() && e.ops.GetV6Only() {
+		return &tcpip.ErrInvalidEndpointState{}
+	}
 	err = e.bindLocked(addr)
 	switch err.(type) {
 	case *tcpip.ErrPortInUse, *tcpip.ErrNoPortAvailable:
 		// Like Linux, do not go back to the address that a disconnected endpoint
 		// keeps.
-		e.TransportEndpointInfo.ID.Local = netip.AddrPort{}
-		e.BindAddr = netip.Addr{}
-		e.boundNICID = 0
+		e.dropLocalAddressLocked()
 	}
 	return err
 }
 
+// bindLocked binds the endpoint to addr. It does not check IPV6_V6ONLY for an
+// IPv4 address, because an endpoint that keeps such an address after a disconnect
+// can bind to it again, even if the option was set since.
+//
 // +checklocks:e.mu
 func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	// Don't allow binding once endpoint is not in the initial state
@@ -3263,13 +3295,9 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	info.ID.Local = netip.AddrPort{}
 
 	bindAddr := addr.Addr
-	addr, netProto, err := info.AddrNetProtoLocked(addr, e.ops.GetV6Only(), true /* bind */)
+	addr, netProto, err := info.AddrNetProtoLocked(addr, false /* v6only */, true /* bind */)
 	if err != nil {
 		return err
-	}
-	if addr.Addr.Is4() && oldLocal.Addr().Is6() {
-		// Linux makes a socket IPv6-only when it is bound to an IPv6 address.
-		return &tcpip.ErrInvalidEndpointState{}
 	}
 
 	netProtos := []tcpip.NetworkProtocolNumber{netProto}
@@ -3323,6 +3351,11 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return err
 	}
 
+	if addr.Addr.Is6() {
+		// Like Linux, an endpoint that is bound to an IPv6 address is IPv6-only.
+		// This matters after a disconnect, when it can bind or connect again.
+		e.ops.SetV6Only(true)
+	}
 	e.BindAddr = bindAddr
 	e.boundBindToDevice = bindToDevice
 	e.boundPortFlags = e.portFlags
@@ -3444,7 +3477,7 @@ func (e *Endpoint) onICMPError(id stack.TransportEndpointID, err tcpip.Error, tr
 
 	if connecting {
 		e.mu.Lock()
-		if !e.matchesIDLocked(id) {
+		if !e.matchesPacketLocked(id, pkt) {
 			// The connection that the error is for was disconnected.
 			e.mu.Unlock()
 			return
@@ -3477,7 +3510,7 @@ func (e *Endpoint) HandleError(id stack.TransportEndpointID, transErr stack.Tran
 	handlePacketTooBig := func(mtu uint32) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		if !e.matchesIDLocked(id) {
+		if !e.matchesPacketLocked(id, pkt) {
 			return
 		}
 		e.sndQueueInfo.sndQueueMu.Lock()

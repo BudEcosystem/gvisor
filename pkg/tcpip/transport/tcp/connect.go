@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sync"
@@ -1183,16 +1184,9 @@ func (e *Endpoint) transitionToStateCloseLocked() {
 // segment to any other listening endpoint. We reply with RST if we cannot find
 // one.
 func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
-	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, s.id, s.pkt.NICID)
-	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && s.id.Local.Addr().Unmap().Is4() {
-		// Dual-stack socket, try IPv4.
-		ep = e.stack.FindTransportEndpoint(
-			header.IPv4ProtocolNumber,
-			e.TransProto,
-			s.id,
-			s.pkt.NICID,
-		)
-	}
+	// Use the network protocol of the packet, as for a new packet. It can differ
+	// from e.NetProto, because e can be a dual-stack socket.
+	ep := e.stack.FindTransportEndpoint(s.pkt.NetworkProtocolNumber, e.TransProto, s.id, s.pkt.NICID)
 	if ep == nil {
 		if !s.flags.Contains(header.TCPFlagRst) {
 			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
@@ -1218,7 +1212,7 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 func (e *Endpoint) dequeueSegmentLocked() *segment {
 	for {
 		s := e.segmentQueue.dequeue()
-		if s == nil || e.matchesIDLocked(s.id) {
+		if s == nil || e.matchesPacketLocked(s.id, s.pkt) {
 			return s
 		}
 		e.tryDeliverSegmentFromClosedEndpoint(s)
@@ -1226,16 +1220,22 @@ func (e *Endpoint) dequeueSegmentLocked() *segment {
 	}
 }
 
-// matchesIDLocked returns whether a packet with the given ID, that was matched to
-// this endpoint, is for the current connection or listener.
+// matchesPacketLocked returns whether a packet with the given ID, that was matched
+// to this endpoint, is for the current connection or listener.
 //
 // +checklocks:e.mu
-func (e *Endpoint) matchesIDLocked(id stack.TransportEndpointID) bool {
+func (e *Endpoint) matchesPacketLocked(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 	if e.disconnects.Load() == 0 {
 		return true
 	}
+	if e.boundBindToDevice != 0 && e.boundBindToDevice != pkt.NICID {
+		return false
+	}
 	if e.EndpointState() != StateListen {
 		return id == e.TransportEndpointInfo.ID
+	}
+	if !slices.Contains(e.effectiveNetProtos, pkt.NetworkProtocolNumber) {
+		return false
 	}
 	local := e.TransportEndpointInfo.ID.Local
 	return id.Local.Port() == local.Port() && (!local.Addr().IsValid() || id.Local.Addr() == local.Addr())

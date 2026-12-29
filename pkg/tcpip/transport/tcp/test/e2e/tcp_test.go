@@ -410,32 +410,12 @@ func TestLatePacketsAfterDisconnect(t *testing.T) {
 	const newPort = context.TestPort + 1
 	syn := connectAttempt(t, c, newPort)
 	late := func(flags header.TCPFlags) *stack.PacketBuffer {
-		segment := c.BuildSegment(nil, &context.Headers{
-			SrcPort: context.TestPort,
-			DstPort: oldID.Local.Port(),
-			Flags:   flags,
-			SeqNum:  context.TestInitialSequenceNumber + 1,
-			AckNum:  c.IRS.Add(1),
-			RcvWnd:  30000,
-		})
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: segment})
-		pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
-		pkt.NICID = 1
-		if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
-			t.Fatal("no IPv4 header")
-		}
-		if !parse.TCP(pkt) {
-			t.Fatal("no TCP header")
-		}
-		return pkt
+		return queuedSegment(t, c, oldID.Local.Port(), flags, c.IRS.Add(1))
 	}
 
-	protocol := c.Stack().TransportProtocolInstance(tcp.ProtocolNumber).(interface {
-		QueuePacket(stack.TransportEndpoint, stack.TransportEndpointID, *stack.PacketBuffer)
-	})
 	for _, flags := range []header.TCPFlags{header.TCPFlagSyn, header.TCPFlagAck, header.TCPFlagSyn | header.TCPFlagAck, header.TCPFlagRst | header.TCPFlagAck} {
 		pkt := late(flags)
-		protocol.QueuePacket(c.EP.(stack.TransportEndpoint), oldID, pkt)
+		queuePacket(c, oldID, pkt)
 		pkt.DecRef()
 		if !flags.Contains(header.TCPFlagRst) {
 			// The answer is the same as without an endpoint.
@@ -469,6 +449,145 @@ func TestLatePacketsAfterDisconnect(t *testing.T) {
 	data := c.GetPacket()
 	defer data.Release()
 	checker.IPv4(t, data, checker.PayloadLen(header.TCPMinimumSize+400), checker.TCP(checker.DstPort(newPort)))
+}
+
+// A SYN that was queued for an endpoint before a disconnect goes to the endpoint
+// that would get it now, given the network protocol and the NIC of the packet.
+func TestQueuedSYNAfterDisconnect(t *testing.T) {
+	const (
+		otherNIC  = 3
+		localPort = context.StackPort
+	)
+	listen := func(t *testing.T, ep tcpip.Endpoint, addr tcpip.FullAddress) {
+		t.Helper()
+		if err := ep.Bind(addr); err != nil {
+			t.Fatalf("Bind(%+v): %s", addr, err)
+		}
+		if err := ep.Listen(1); err != nil {
+			t.Fatalf("Listen(1): %s", err)
+		}
+	}
+	v4Mapped := tcpip.FullAddress{Addr: context.StackV4MappedAddr}
+
+	for _, test := range []struct {
+		name string
+		// setUp listens again after the disconnect of c.EP.
+		setUp     func(*testing.T, *context.Context, func(v6only bool) tcpip.Endpoint)
+		wantFlags header.TCPFlags
+	}{
+		{
+			name: "IPv6-only listener",
+			setUp: func(t *testing.T, _ *context.Context, newEP func(bool) tcpip.Endpoint) {
+				listen(t, newEP(true /* v6only */), tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "dual-stack listener",
+			setUp: func(t *testing.T, _ *context.Context, newEP func(bool) tcpip.Endpoint) {
+				listen(t, newEP(false /* v6only */), tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagSyn | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, IPv6-only",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				c.EP.SocketOptions().SetV6Only(true)
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, another NIC",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				if err := c.EP.SocketOptions().SetBindToDevice(otherNIC); err != nil {
+					t.Fatalf("SetBindToDevice(%d): %s", otherNIC, err)
+				}
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, same NIC",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				if err := c.EP.SocketOptions().SetBindToDevice(1); err != nil {
+					t.Fatalf("SetBindToDevice(1): %s", err)
+				}
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagSyn | header.TCPFlagAck,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			if err := c.Stack().CreateNIC(otherNIC, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d, _): %s", otherNIC, err)
+			}
+			newEP := func(v6only bool) tcpip.Endpoint {
+				var wq waiter.Queue
+				ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+				if err != nil {
+					t.Fatalf("NewEndpoint(_, IPv6, _): %s", err)
+				}
+				t.Cleanup(ep.Close)
+				ep.SocketOptions().SetV6Only(v6only)
+				return ep
+			}
+
+			// The port is chosen by the stack, so that a disconnect releases it.
+			c.EP = newEP(false /* v6only */)
+			listen(t, c.EP, v4Mapped)
+			if err := c.EP.Disconnect(); err != nil {
+				t.Fatalf("c.EP.Disconnect(): %s", err)
+			}
+			test.setUp(t, c, newEP)
+
+			pkt := queuedSegment(t, c, localPort, header.TCPFlagSyn, 0 /* ackNum */)
+			defer pkt.DecRef()
+			queuePacket(c, stack.TransportEndpointID{
+				Local:  netip.AddrPortFrom(context.StackAddr, localPort),
+				Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+			}, pkt)
+			answer := c.GetPacket()
+			defer answer.Release()
+			checker.IPv4(t, answer, checker.TCP(
+				checker.SrcPort(localPort),
+				checker.DstPort(context.TestPort),
+				checker.TCPFlags(test.wantFlags),
+			))
+		})
+	}
+}
+
+// queuedSegment returns an IPv4 segment as the network layer delivers it.
+func queuedSegment(t *testing.T, c *context.Context, dstPort uint16, flags header.TCPFlags, ackNum seqnum.Value) *stack.PacketBuffer {
+	t.Helper()
+	segment := c.BuildSegment(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: dstPort,
+		Flags:   flags,
+		SeqNum:  context.TestInitialSequenceNumber + 1,
+		AckNum:  ackNum,
+		RcvWnd:  30000,
+	})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: segment})
+	pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
+	pkt.NICID = 1
+	if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
+		t.Fatal("no IPv4 header")
+	}
+	if !parse.TCP(pkt) {
+		t.Fatal("no TCP header")
+	}
+	return pkt
+}
+
+// queuePacket queues a packet for c.EP, as if the demuxer had found it for id.
+func queuePacket(c *context.Context, id stack.TransportEndpointID, pkt *stack.PacketBuffer) {
+	c.Stack().TransportProtocolInstance(tcp.ProtocolNumber).(interface {
+		QueuePacket(stack.TransportEndpoint, stack.TransportEndpointID, *stack.PacketBuffer)
+	}).QueuePacket(c.EP.(stack.TransportEndpoint), id, pkt)
 }
 
 type icmpv4DestinationPortUnreachable struct{}

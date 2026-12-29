@@ -396,6 +396,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		// behavior.
 		bufPtr := sendfileBufPool.Get().(*[]byte)
 		defer sendfileBufPool.Put(bufPtr)
+		outConnectionID := outFile.ConnectionID()
 		for {
 			bufLen := min(count-total, pipe.MaximumPipeSize)
 			buf := (*bufPtr)[:bufLen]
@@ -412,7 +413,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 			wbuf := buf[:readN]
 			for len(wbuf) > 0 {
 				var writeN int64
-				writeN, err = outFile.Write(t, usermem.BytesIOSequence(wbuf), vfs.WriteOptions{})
+				writeN, err = outFile.Write(t, usermem.BytesIOSequence(wbuf), vfs.WriteOptions{ConnectionID: outConnectionID})
 				wbuf = wbuf[writeN:]
 				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
 					err = dw.waitForOut(t)
