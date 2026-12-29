@@ -1153,6 +1153,12 @@ func (e *Endpoint) sendResetLocked() {
 	if e.rcv != nil {
 		ackNum = e.rcv.RcvNxt
 	}
+	if e.EndpointState() == StateSynRecv && e.h != nil && e.h.active {
+		// The peer opened the connection at the same time, so it already has our
+		// SYN. It ignores a RST that has another sequence number.
+		resetSeqNum = e.h.iss + 1
+		ackNum = e.h.ackNum
+	}
 	const flags = header.TCPFlagAck | header.TCPFlagRst
 	e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
 }

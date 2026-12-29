@@ -3664,6 +3664,50 @@ TEST(TcpDisconnectTest, DualStack) {
       SyscallSucceeds());
 }
 
+// A socket whose connect() failed because another socket already has that
+// connection keeps its local address, and can listen or connect elsewhere.
+TEST_P(SimpleTcpSocketTest, ListenAfterFailedConnect) {
+  BoundSocket listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(GetParam(), 1));
+  const FileDescriptor first =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  const FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage addr = {};
+  addr.ss_family = GetParam();
+  socklen_t addrlen = listener.addrlen;
+  for (const int fd : {first.get(), second.get()}) {
+    ASSERT_THAT(
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &kSockOptOn, sizeof(int)),
+        SyscallSucceeds());
+    // The second socket gets the port of the first one.
+    ASSERT_THAT(bind(fd, AsSockAddr(&addr), addrlen), SyscallSucceeds());
+    ASSERT_THAT(getsockname(fd, AsSockAddr(&addr), &addrlen),
+                SyscallSucceeds());
+  }
+  ASSERT_THAT(RetryEINTR(connect)(first.get(), AsSockAddr(&listener.addr),
+                                  listener.addrlen),
+              SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(connect)(second.get(), AsSockAddr(&listener.addr),
+                                  listener.addrlen),
+              SyscallFailsWithErrno(EADDRNOTAVAIL));
+
+  sockaddr_storage got = {};
+  socklen_t gotlen = sizeof(got);
+  ASSERT_THAT(getsockname(second.get(), AsSockAddr(&got), &gotlen),
+              SyscallSucceeds());
+  EXPECT_EQ(memcmp(&got, &addr, addrlen), 0);
+
+  ASSERT_THAT(Disconnect(second.get()), SyscallSucceeds());
+  ASSERT_THAT(listen(second.get(), 1), SyscallSucceeds());
+  // A connection to the wildcard address reaches the loopback address.
+  const FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(RetryEINTR(connect)(client.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  EXPECT_NO_ERRNO(Accept(second.get(), nullptr, nullptr));
+}
+
 // A disconnected dual-stack socket does not take IPv4 connections on a port
 // that another socket is bound to.
 TEST(TcpDisconnectTest, DualStackPortInUse) {
@@ -4201,6 +4245,36 @@ TEST(TcpDisconnectTest, BindOtherAddress) {
     ASSERT_THAT(set_v6only(s.get(), 0), SyscallSucceeds());
     ASSERT_THAT(listen(s.get(), 1), SyscallSucceeds());
     EXPECT_THAT(connect_to_listener("::ffff:127.0.0.1"), SyscallSucceeds());
+  }
+  for (const char* ip : {"::ffff:0.0.0.0", "::ffff:127.0.0.1"}) {
+    // A socket that is bound to an IPv4-mapped address cannot connect to an
+    // IPv6 address, because its port is reserved only for IPv4.
+    SCOPED_TRACE(ip);
+    const BoundSocket listener4 =
+        ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(AF_INET, 1));
+    const BoundSocket listener6 =
+        ASSERT_NO_ERRNO_AND_VALUE(ListenLoopback(AF_INET6, 1));
+    const uint16_t port4 =
+        reinterpret_cast<const sockaddr_in*>(&listener4.addr)->sin_port;
+    const FileDescriptor s =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+    ASSERT_THAT(bind_to(s.get(), address(ip, 0)), SyscallSucceeds());
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_THAT(
+          connect(s.get(), AsSockAddr(&listener6.addr), listener6.addrlen),
+          SyscallFailsWithErrno(EAFNOSUPPORT));
+      // The unspecified address stands for the IPv4 loopback address.
+      const sockaddr_in6 any = address("::", port4);
+      ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&any), sizeof(any)),
+                  SyscallSucceeds());
+      sockaddr_in6 peer = {};
+      socklen_t len = sizeof(peer);
+      ASSERT_THAT(getpeername(s.get(), AsSockAddr(&peer), &len),
+                  SyscallSucceeds());
+      EXPECT_EQ(memcmp(&peer.sin6_addr, &v4.sin6_addr, sizeof(in6_addr)), 0);
+      ASSERT_THAT(Disconnect(s.get()), SyscallSucceeds());
+      ASSERT_NO_FATAL_FAILURE(expect_address(s.get(), v4));
+    }
   }
   {
     // A bind() that fails because of the port does not leave an address.

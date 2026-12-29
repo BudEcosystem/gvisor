@@ -2893,6 +2893,15 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 // +checklocks:e.mu
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
+	if s := e.EndpointState(); (s == StateInitial || s == StateBound) && e.NetProto == header.IPv6ProtocolNumber && e.BindAddr.Unmap().Is4() {
+		// Like Linux, an endpoint that is bound to an IPv4-mapped address cannot
+		// connect to an IPv6 address. Its port is reserved only for IPv4.
+		if !addr.Addr.IsValid() || addr.Addr == header.IPv6Any {
+			addr.Addr = netip.AddrFrom16(header.IPv4Loopback.As16())
+		} else if !addr.Addr.Unmap().Is4() {
+			return &tcpip.ErrAddressFamilyNotSupported{}
+		}
+	}
 	connectingAddr := addr.Addr
 
 	if s := e.EndpointState(); (s == StateInitial || s == StateBound) && e.TransportEndpointInfo.ID.Local.Addr().Is6() && addr.Addr.Unmap().Is4() && !e.ops.GetV6Only() {
@@ -2964,6 +2973,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 	defer r.Release()
 
+	oldID := e.TransportEndpointInfo.ID
 	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(r.LocalAddress(), e.TransportEndpointInfo.ID.Local.Port())
 	e.TransportEndpointInfo.ID.Remote = netip.AddrPortFrom(r.RemoteAddress(), addr.Port)
 
@@ -2976,6 +2986,8 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	oldState := e.EndpointState()
 	e.setEndpointState(StateConnecting)
 	if err := e.registerEndpoint(addr, netProto, r.NICID()); err != nil {
+		// The endpoint can still listen, or connect to another address.
+		e.TransportEndpointInfo.ID = oldID
 		e.setEndpointState(oldState)
 		if _, ok := err.(*tcpip.ErrPortInUse); ok {
 			return &tcpip.ErrBadLocalAddress{}

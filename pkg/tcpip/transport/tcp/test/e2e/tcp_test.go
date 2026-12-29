@@ -11512,6 +11512,21 @@ func TestSetExperimentOptionWithOptionDisabled(t *testing.T) {
 }
 
 func TestCloseInSynRecvWithLinger(t *testing.T) {
+	testResetInSynRecv(t, func(ep tcpip.Endpoint) { ep.Close() }, tcp.StateError)
+}
+
+func TestDisconnectInSynRecv(t *testing.T) {
+	testResetInSynRecv(t, func(ep tcpip.Endpoint) {
+		if err := ep.Disconnect(); err != nil {
+			t.Fatalf("ep.Disconnect(): %s", err)
+		}
+	}, tcp.StateInitial)
+}
+
+// testResetInSynRecv calls end on an endpoint that is in StateSynRecv after a
+// simultaneous open, and checks the RST that it sends and its final state.
+func testResetInSynRecv(t *testing.T, end func(tcpip.Endpoint), wantState tcp.EndpointState) {
+	t.Helper()
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 
@@ -11578,25 +11593,24 @@ func TestCloseInSynRecvWithLinger(t *testing.T) {
 		t.Fatalf("got State() = %s, want %s", got, want)
 	}
 
-	c.EP.Close()
+	end(c.EP)
 
-	// With SO_LINGER enabled and timeout 0, Close() should cause an RST to
-	// be sent. As the endpoint is not established, it should have snd and rcv
-	// fields as nil, which should cause the RST packet to have sequence number
-	// and receive window size to be zero.
+	// The endpoint should send a RST. The peer only accepts it if it has the
+	// sequence number after the SYN.
 	v = c.GetPacket()
 	defer v.Release()
 	checker.IPv4(t, v,
 		checker.TCP(
 			checker.DstPort(context.TestPort),
 			checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck),
-			checker.TCPSeqNum(0),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(iss)+1),
 			checker.TCPWindow(0),
 		),
 	)
 
-	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateError; got != want {
-		t.Fatalf("got State() = %s, want %s", got, want)
+	if got := tcp.EndpointState(c.EP.State()); got != wantState {
+		t.Fatalf("got State() = %s, want %s", got, wantState)
 	}
 }
 
